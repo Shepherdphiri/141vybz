@@ -1,6 +1,7 @@
 import React from 'react';
 import { Moon, Sun } from 'lucide-react';
 import type { ThemeMode } from '../hooks/useTheme';
+import { resolveAssetUrl } from '../lib/api';
 import type { StationProfile } from '../types/radio';
 import { PWAInstallButton } from './PWAInstallButton';
 
@@ -27,7 +28,8 @@ export const StationLogoMark: React.FC<{
       ? 'w-10 h-10'
       : 'w-8 h-8';
 
-  if (logoUrl) {
+  const resolvedLogoUrl = resolveAssetUrl(logoUrl);
+  if (resolvedLogoUrl) {
     return (
       <div
         className={`${dims} rounded-xl border border-zinc-200 dark:border-zinc-800 shrink-0 bg-zinc-950/90 overflow-hidden flex items-center justify-center ${
@@ -35,7 +37,7 @@ export const StationLogoMark: React.FC<{
         }`}
       >
         <img
-          src={logoUrl}
+          src={resolvedLogoUrl}
           alt={`${name} logo`}
           referrerPolicy="no-referrer"
           className={`w-full h-full ${logoFit === 'cover' ? 'object-cover' : 'object-contain'}`}

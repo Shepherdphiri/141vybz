@@ -46,9 +46,14 @@ export class StudioAudioEngine {
   private recordedChunks: Blob[] = [];
 
   private sequence = 0;
-  private targetSampleRate: StudioQuality = 24000;
+  private targetSampleRate: StudioQuality = 48000;
   private isStreaming = false;
   private onPcmFrame: ((buffer: ArrayBuffer) => void) | null = null;
+
+  // Stateful low-pass + fractional resampler state for 24 kHz Voice mode
+  private lpState = 0;
+  private prevMonoSample = 0;
+  private resamplePos = 0;
 
   private micVolume = 1.0;
   private micMuted = false;
@@ -66,15 +71,18 @@ export class StudioAudioEngine {
       return;
     }
 
-    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-    this.ctx = new AudioCtx({ latencyHint: 'interactive' });
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    this.ctx = new AudioCtx({ latencyHint: 'playback' });
 
+    // Transparent safety limiter so mastered music stays dynamic without clipping when mic mixes in
     this.compressor = this.ctx.createDynamicsCompressor();
-    this.compressor.threshold.value = -16;
-    this.compressor.knee.value = 18;
-    this.compressor.ratio.value = 4;
-    this.compressor.attack.value = 0.005;
-    this.compressor.release.value = 0.15;
+    this.compressor.threshold.value = -4;
+    this.compressor.knee.value = 6;
+    this.compressor.ratio.value = 3;
+    this.compressor.attack.value = 0.003;
+    this.compressor.release.value = 0.25;
 
     this.masterGain = this.ctx.createGain();
     this.masterGain.gain.value = 1.0;
@@ -88,7 +96,7 @@ export class StudioAudioEngine {
 
     this.recordDest = this.ctx.createMediaStreamDestination();
 
-    // Wire Master Bus -> Compressor -> Master Gain -> Analyser -> Monitor & Recorder
+    // Wire Master Bus -> Limiter -> Master Gain -> Analyser -> Monitor & Recorder
     this.compressor.connect(this.masterGain);
     this.masterGain.connect(this.masterAnalyser);
     this.masterAnalyser.connect(this.monitorGain);
@@ -137,8 +145,8 @@ export class StudioAudioEngine {
     this.playlistGain.connect(this.playlistAnalyser);
     this.playlistAnalyser.connect(this.compressor);
 
-    // Setup PCM Encoder tap (1024 samples per frame for low latency)
-    this.processorNode = this.ctx.createScriptProcessor(1024, 1, 1);
+    // Stereo 2048-sample PCM encoder (~42-46ms frames: cuts WebSocket jitter & keeps full stereo image)
+    this.processorNode = this.ctx.createScriptProcessor(2048, 2, 2);
     this.silentSink = this.ctx.createGain();
     this.silentSink.gain.value = 0;
 
@@ -148,40 +156,99 @@ export class StudioAudioEngine {
 
     this.processorNode.onaudioprocess = (event) => {
       if (!this.isStreaming || !this.onPcmFrame || !this.ctx) return;
-      const input = event.inputBuffer.getChannelData(0);
-      const encoded = this.encodePcmFrame(input, this.ctx.sampleRate, this.targetSampleRate);
+      const left = event.inputBuffer.getChannelData(0);
+      const right =
+        event.inputBuffer.numberOfChannels > 1 ? event.inputBuffer.getChannelData(1) : left;
+      const encoded =
+        this.targetSampleRate === 48000
+          ? this.encodeStereoNativeFrame(left, right, this.ctx.sampleRate)
+          : this.encodeMonoVoiceFrame(left, right, this.ctx.sampleRate, this.targetSampleRate);
       this.onPcmFrame(encoded);
     };
 
     this.applyDeckGains();
   }
 
-  private encodePcmFrame(input: Float32Array, sourceRate: number, targetRate: number): ArrayBuffer {
-    let samples: Float32Array;
-    if (sourceRate === targetRate) {
-      samples = input;
-    } else {
-      const ratio = sourceRate / targetRate;
-      const outLen = Math.max(1, Math.floor(input.length / ratio));
-      samples = new Float32Array(outLen);
-      for (let i = 0; i < outLen; i++) {
-        const srcIdx = i * ratio;
-        const idx0 = Math.floor(srcIdx);
-        const idx1 = Math.min(input.length - 1, idx0 + 1);
-        const frac = srcIdx - idx0;
-        samples[i] = input[idx0] * (1 - frac) + input[idx1] * frac;
-      }
+  /**
+   * Studio HD (0x02): True 16-bit Stereo PCM at exact AudioContext sample rate.
+   * Avoids resampling distortion, frame-boundary phase discontinuities, and mono phase cancellation.
+   */
+  private encodeStereoNativeFrame(
+    left: Float32Array,
+    right: Float32Array,
+    sampleRate: number
+  ): ArrayBuffer {
+    const frameCount = left.length;
+    const headerBytes = 9;
+    const buffer = new ArrayBuffer(headerBytes + frameCount * 4);
+    const view = new DataView(buffer);
+    view.setUint8(0, 0x02); // Binary Stereo Audio PCM Frame
+    view.setUint32(1, this.sequence++, true);
+    view.setFloat32(5, sampleRate, true);
+
+    let offset = headerBytes;
+    for (let i = 0; i < frameCount; i++) {
+      const l = Math.max(-1, Math.min(1, left[i]));
+      const r = Math.max(-1, Math.min(1, right[i]));
+      view.setInt16(offset, l < 0 ? l * 0x8000 : l * 0x7fff, true);
+      view.setInt16(offset + 2, r < 0 ? r * 0x8000 : r * 0x7fff, true);
+      offset += 4;
+    }
+    return buffer;
+  }
+
+  /**
+   * Low-Latency Voice (0x01): Anti-aliased, stateful fractional downsampled Mono PCM.
+   */
+  private encodeMonoVoiceFrame(
+    left: Float32Array,
+    right: Float32Array,
+    sourceRate: number,
+    targetRate: number
+  ): ArrayBuffer {
+    const n = left.length;
+    const filtered = new Float32Array(n);
+
+    // Simple 1-pole anti-aliasing low-pass filter (~10 kHz cutoff at 44.1/48 kHz)
+    const rc = 1 / (2 * Math.PI * Math.min(10000, targetRate * 0.42));
+    const dt = 1 / sourceRate;
+    const alpha = dt / (rc + dt);
+
+    let lp = this.lpState;
+    for (let i = 0; i < n; i++) {
+      const mono = 0.5 * (left[i] + right[i]);
+      lp += alpha * (mono - lp);
+      filtered[i] = lp;
+    }
+    this.lpState = lp;
+
+    const step = sourceRate / targetRate;
+    const maxOut = Math.ceil(n / step) + 2;
+    const outSamples = new Float32Array(maxOut);
+    let outCount = 0;
+
+    let pos = this.resamplePos;
+    while (pos < n) {
+      const idx0 = Math.floor(pos);
+      const frac = pos - idx0;
+      const s0 = idx0 < 0 ? this.prevMonoSample : filtered[idx0];
+      const s1 = idx0 + 1 < n ? filtered[idx0 + 1] : filtered[n - 1];
+      outSamples[outCount++] = s0 * (1 - frac) + s1 * frac;
+      pos += step;
     }
 
+    this.resamplePos = pos - n;
+    this.prevMonoSample = filtered[n - 1];
+
     const headerBytes = 9;
-    const buffer = new ArrayBuffer(headerBytes + samples.length * 2);
+    const buffer = new ArrayBuffer(headerBytes + outCount * 2);
     const view = new DataView(buffer);
-    view.setUint8(0, 0x01); // Binary Audio PCM Frame
+    view.setUint8(0, 0x01); // Binary Mono Audio PCM Frame
     view.setUint32(1, this.sequence++, true);
     view.setFloat32(5, targetRate, true);
 
-    for (let i = 0; i < samples.length; i++) {
-      const clamped = Math.max(-1, Math.min(1, samples[i]));
+    for (let i = 0; i < outCount; i++) {
+      const clamped = Math.max(-1, Math.min(1, outSamples[i]));
       view.setInt16(headerBytes + i * 2, clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff, true);
     }
     return buffer;
@@ -380,7 +447,17 @@ export class StudioAudioEngine {
     this.targetSampleRate = sampleRate;
     this.onPcmFrame = onFrame;
     this.sequence = 0;
+    this.lpState = 0;
+    this.prevMonoSample = 0;
+    this.resamplePos = 0;
     this.isStreaming = true;
+  }
+
+  public setTargetSampleRate(sampleRate: StudioQuality): void {
+    this.targetSampleRate = sampleRate;
+    this.lpState = 0;
+    this.prevMonoSample = 0;
+    this.resamplePos = 0;
   }
 
   public isPcmStreaming(): boolean {

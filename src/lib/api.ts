@@ -10,6 +10,21 @@ import type {
   StationProfile,
 } from '../types/radio';
 
+const API_BASE_URL = (import.meta.env.VITE_API_URL || '').trim().replace(/\/+$/, '');
+
+export function resolveApiUrl(path: string): string {
+  if (!API_BASE_URL || !path.startsWith('/')) return path;
+  return `${API_BASE_URL}${path}`;
+}
+
+export function resolveAssetUrl(url: string | null): string | null {
+  if (!url) return null;
+  if (API_BASE_URL && url.startsWith('/api/')) {
+    return `${API_BASE_URL}${url}`;
+  }
+  return url;
+}
+
 export class ApiError extends Error {
   public readonly status: number;
   constructor(message: string, status: number) {
@@ -33,7 +48,7 @@ async function requestJson<T>(
   }
 
   try {
-    const res = await fetch(url, { ...options, headers });
+    const res = await fetch(resolveApiUrl(url), { ...options, headers });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       throw new ApiError(

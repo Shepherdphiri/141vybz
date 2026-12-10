@@ -107,7 +107,7 @@ export function useRadioSocket({ adminToken, onAuthRejected, onPcmFrame, getMeas
 
   const sendBinary = useCallback((buffer: ArrayBuffer) => {
     const ws = wsRef.current;
-    if (ws && ws.readyState === WebSocket.OPEN && ws.bufferedAmount < 512 * 1024) {
+    if (ws && ws.readyState === WebSocket.OPEN && ws.bufferedAmount < 1024 * 1024) {
       ws.send(buffer);
     }
   }, []);
@@ -121,8 +121,18 @@ export function useRadioSocket({ adminToken, onAuthRejected, onPcmFrame, getMeas
 
     const connect = () => {
       if (disposed) return;
-      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const ws = new WebSocket(`${protocol}//${window.location.host}/ws`);
+      const customWsUrl = (import.meta.env.VITE_WS_URL || '').trim().replace(/\/+$/, '');
+      const customApiUrl = (import.meta.env.VITE_API_URL || '').trim().replace(/\/+$/, '');
+      let wsUrl: string;
+      if (customWsUrl) {
+        wsUrl = customWsUrl.endsWith('/ws') ? customWsUrl : `${customWsUrl}/ws`;
+      } else if (customApiUrl) {
+        wsUrl = `${customApiUrl.replace(/^http:/i, 'ws:').replace(/^https:/i, 'wss:')}/ws`;
+      } else {
+        const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+        wsUrl = `${protocol}//${window.location.host}/ws`;
+      }
+      const ws = new WebSocket(wsUrl);
       ws.binaryType = 'arraybuffer';
       wsRef.current = ws;
 

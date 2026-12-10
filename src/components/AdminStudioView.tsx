@@ -1718,6 +1718,7 @@ export const AdminStudioView: React.FC<AdminStudioViewProps> = ({
                         onChange={(e) => {
                           const q = Number(e.target.value) as StudioQuality;
                           setQuality(q);
+                          engineRef.current?.setTargetSampleRate(q);
                           if (isLive) updateBroadcast({ sampleRate: q });
                         }}
                         className="px-3 py-2 text-xs rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 text-zinc-800 dark:text-zinc-200"

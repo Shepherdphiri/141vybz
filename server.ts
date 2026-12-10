@@ -15,6 +15,27 @@ async function startServer() {
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '2mb' }));
 
+  const corsOrigin = (process.env.CORS_ORIGIN || '').trim();
+  if (corsOrigin) {
+    const allowed = corsOrigin.split(',').map((s) => s.trim()).filter(Boolean);
+    app.use('/api', (req, res, next) => {
+      const reqOrigin = req.headers.origin;
+      if (allowed.includes('*')) {
+        res.setHeader('Access-Control-Allow-Origin', '*');
+      } else if (reqOrigin && allowed.includes(reqOrigin)) {
+        res.setHeader('Access-Control-Allow-Origin', reqOrigin);
+        res.setHeader('Vary', 'Origin');
+      }
+      res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PATCH,DELETE,OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization');
+      if (req.method === 'OPTIONS') {
+        res.status(204).end();
+        return;
+      }
+      next();
+    });
+  }
+
   // Mount dynamic REST API
   app.use('/api', createApiRouter());
 
